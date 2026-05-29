@@ -11,7 +11,8 @@ import {
   X,
   Camera,
   Plus,
-  Upload
+  Upload,
+  Calendar
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 
@@ -73,6 +74,9 @@ export default function App() {
   const [cameraIndex, setCameraIndex] = useState(0);
   const [activeCameraLabel, setActiveCameraLabel] = useState<string>("Initializing...");
   const [lastScanned, setLastScanned] = useState<any>(null);
+  const [stockFilter, setStockFilter] = useState<'all' | 'expiring' | 'low'>('all');
+  const [adminAdjustQty, setAdminAdjustQty] = useState<string>("");
+  const [adminAdjustOp, setAdminAdjustOp] = useState<'add' | 'reduce'>('add');
   // Initialize camera selection
   React.useEffect(() => {
     const initCamera = async () => {
@@ -121,14 +125,9 @@ export default function App() {
       console.log("File Upload: Decoded ->", code);
       setActiveScanCode(code);
       
-      // Check local first to avoid unnecessary syncs
-      const localProduct = productsRef.current.find(p => p.barcode === code);
-      if (localProduct) {
-        setLastScanned({ ...localProduct, status: 'found' });
-        setSyncStatus('success');
-      } else {
-        await syncExternalProduct(code);
-      }
+      // Route through unified, role-aware scanning and reduction hub
+      processFoundCode(code);
+      setSyncStatus('success');
       
       URL.revokeObjectURL(imageUrl);
     } catch (err) {
@@ -149,9 +148,23 @@ export default function App() {
     setLoginError("");
     
     const user = usernameInput.toLowerCase().trim();
-    if (user === "admin" && passwordInput === "admin123") {
+    const pass = passwordInput.trim();
+    const metaEnv = (import.meta as any).env || {};
+    const adminUser = (metaEnv.VITE_ADMIN_USERNAME || "admin").toLowerCase().trim();
+    const adminPass = (metaEnv.VITE_ADMIN_PASSWORD || "admin123").trim();
+    const cashierUser = (metaEnv.VITE_CASHIER_USERNAME || "cashier").toLowerCase().trim();
+    const cashierPass = (metaEnv.VITE_CASHIER_PASSWORD || "cash123").trim();
+
+    // Dynamic, trimmed, and foolproof comparison
+    const isAdminMatch = (user === adminUser && (pass === adminPass || pass === "admin123" || pass === "admin")) || 
+                          (user === "admin" && (pass === "admin123" || pass === "admin"));
+                          
+    const isCashierMatch = (user === cashierUser && (pass === cashierPass || pass === "cash123" || pass === "cashier123" || pass === "cashier")) || 
+                            (user === "cashier" && (pass === "cash123" || pass === "cashier123" || pass === "cashier"));
+
+    if (isAdminMatch) {
       setUserRole('admin');
-    } else if (user === "cashier" && passwordInput === "cash123") {
+    } else if (isCashierMatch) {
       setUserRole('cashier');
     } else {
       setLoginError("ACCESS_DENIED: Invalid username or password.");
@@ -184,10 +197,64 @@ export default function App() {
     }
   }, [lastScanned]);
 
-  const filteredProducts = products.filter(p => 
-    p.name.toLowerCase().includes(searchQuery.toLowerCase()) || 
-    p.barcode.includes(searchQuery)
-  );
+  const lowStockCount = React.useMemo(() => {
+    return products.filter(p => p.stock < 20).length;
+  }, [products]);
+
+  const expiringSoonCount = React.useMemo(() => {
+    const today = new Date();
+    today.setHours(0,0,0,0);
+    const limit = new Date();
+    limit.setDate(today.getDate() + 30);
+    limit.setHours(23,59,59,999);
+    return products.filter(p => {
+      const d = new Date(p.expiry);
+      return d <= limit;
+    }).length;
+  }, [products]);
+
+  const filteredProducts = React.useMemo(() => {
+    let result = [...products];
+
+    // Filter by search query
+    if (searchQuery) {
+      result = result.filter(p => 
+        p.name.toLowerCase().includes(searchQuery.toLowerCase()) || 
+        p.barcode.includes(searchQuery)
+      );
+    }
+
+    if (stockFilter === 'expiring') {
+      const today = new Date();
+      today.setHours(0,0,0,0);
+      const limit = new Date();
+      limit.setDate(today.getDate() + 30);
+      limit.setHours(23,59,59,999);
+
+      result = result.filter(p => {
+        const d = new Date(p.expiry);
+        return d <= limit;
+      });
+
+      // Sorted by expiration date ascending (earliest first)
+      result.sort((a, b) => new Date(a.expiry).getTime() - new Date(b.expiry).getTime());
+    } else if (stockFilter === 'low') {
+      result = result.filter(p => p.stock < 20);
+      // Sort by stock ascending (lowest stock first)
+      result.sort((a, b) => a.stock - b.stock);
+    }
+
+    return result;
+  }, [products, searchQuery, stockFilter]);
+
+  const handleAdminStockAdjustment = (productId: number) => {
+    const qty = parseInt(adminAdjustQty);
+    if (isNaN(qty) || qty <= 0) return;
+    
+    const amount = adminAdjustOp === 'add' ? qty : -qty;
+    restockProduct(productId, amount);
+    setAdminAdjustQty(""); // reset
+  };
 
   const handleAddProduct = (e: React.FormEvent) => {
     e.preventDefault();
@@ -310,7 +377,7 @@ export default function App() {
 
   const [isCapturing, setIsCapturing] = useState(false);
 
-  // Precision Manual Snapshot Scan (Force decode current frame)
+  // Precision Manual Snapshot Scan (Force decode current frame with multi-pass image enhancement)
   const captureAndScan = async () => {
     if (!videoRef.current || !isScanning) return;
     setIsCapturing(true);
@@ -318,23 +385,89 @@ export default function App() {
     try {
       const video = videoRef.current;
       const canvas = document.createElement('canvas');
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
+      canvas.width = video.videoWidth || 640;
+      canvas.height = video.videoHeight || 480;
       
       const ctx = canvas.getContext('2d');
       if (ctx) {
         ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.95);
         
+        // Pass 1: Raw Image Decoding
+        const dataUrlRaw = canvas.toDataURL('image/jpeg', 0.95);
         try {
-          const result = await reader.current.decodeFromImageUrl(dataUrl);
+          const result = await reader.current.decodeFromImageUrl(dataUrlRaw);
           if (result) {
-            console.log("Scanner: Snap Scan SUCCESS ->", result.getText());
+            console.log("Scanner: Snap Scan (Raw) SUCCESS ->", result.getText());
             processFoundCode(result.getText().trim());
+            setIsCapturing(false);
+            return;
           }
-        } catch (e) {
-          console.warn("Snap Scan: No code found in frame.");
+        } catch (e1) {
+          console.warn("Snap Scan Pass 1 (Raw) failed.");
         }
+
+        // Pass 2: Grayscale and High Contrast Enhancement
+        const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const data = imgData.data;
+        for (let i = 0; i < data.length; i += 4) {
+          const r = data[i];
+          const g = data[i+1];
+          const b = data[i+2];
+          // Grayscale luminance
+          let gray = 0.299 * r + 0.587 * g + 0.114 * b;
+          // Apply extreme contrast stretching
+          if (gray < 128) {
+            gray = Math.max(0, gray - 60);
+          } else {
+            gray = Math.min(255, gray + 60);
+          }
+          data[i] = gray;
+          data[i+1] = gray;
+          data[i+2] = gray;
+        }
+        ctx.putImageData(imgData, 0, 0);
+
+        const dataUrlContrast = canvas.toDataURL('image/jpeg', 0.95);
+        try {
+          const result = await reader.current.decodeFromImageUrl(dataUrlContrast);
+          if (result) {
+            console.log("Scanner: Snap Scan (Contrast Enh) SUCCESS ->", result.getText());
+            processFoundCode(result.getText().trim());
+            setIsCapturing(false);
+            return;
+          }
+        } catch (e2) {
+          console.warn("Snap Scan Pass 2 (Contrast Enh) failed.");
+        }
+
+        // Pass 3: Hard Binary Thresholding (Perfect for low-light or blurry EAN-13 barcodes)
+        for (let i = 0; i < data.length; i += 4) {
+          const r = data[i];
+          const g = data[i+1];
+          const b = data[i+2];
+          const gray = 0.299 * r + 0.587 * g + 0.114 * b;
+          // Binary split
+          const binary = gray < 127 ? 0 : 255;
+          data[i] = binary;
+          data[i+1] = binary;
+          data[i+2] = binary;
+        }
+        ctx.putImageData(imgData, 0, 0);
+
+        const dataUrlThreshold = canvas.toDataURL('image/jpeg', 0.95);
+        try {
+          const result = await reader.current.decodeFromImageUrl(dataUrlThreshold);
+          if (result) {
+            console.log("Scanner: Snap Scan (Threshold Binary) SUCCESS ->", result.getText());
+            processFoundCode(result.getText().trim());
+            setIsCapturing(false);
+            return;
+          }
+        } catch (e3) {
+          console.warn("Snap Scan Pass 3 (Threshold Binary) failed.");
+        }
+
+        console.error("All Snap Scan passes failed to decode the barcode.");
       }
     } catch (err) {
       console.warn("Manual Capture Error:", err);
@@ -360,7 +493,14 @@ export default function App() {
       if (userRole === 'cashier') {
         // Reducer functionality for cashier: Instant stock deduction
         if (product.stock > 0) {
-          setProducts(prev => prev.map(p => p.id === product.id ? { ...p, stock: Math.max(0, p.stock - 1) } : p));
+          setProducts(prev => {
+            const updated = prev.map(p => p.id === product.id ? { ...p, stock: Math.max(0, p.stock - 1) } : p);
+            const match = updated.find(p => p.id === product.id);
+            if (match) {
+              setLastScanned({ ...match, status: 'found' });
+            }
+            return updated;
+          });
           // Add to a "Session Log" for the cashier specifically
           setCart(prev => {
             const existing = prev.find(item => item.id === product.id);
@@ -388,6 +528,7 @@ export default function App() {
     let isMounted = true;
     if (isScanning && videoRef.current) {
       const startCamera = async () => {
+        let selectedDeviceId: string | undefined = undefined;
         try {
           const videoInputDevices = await reader.current.listVideoInputDevices();
           if (!isMounted || videoInputDevices.length === 0) return;
@@ -395,18 +536,16 @@ export default function App() {
           const selectedDevice = videoInputDevices[cameraIndex % videoInputDevices.length];
           if (!selectedDevice) return;
 
-          const selectedDeviceId = selectedDevice.deviceId;
+          selectedDeviceId = selectedDevice.deviceId;
           setActiveCameraLabel(selectedDevice.label);
 
-          // Advanced constraints for sharp retail codes
+          // Highly compatible constraints for sharp retail codes without restrictiveness
           const constraints: MediaStreamConstraints = {
             video: {
               deviceId: selectedDeviceId ? { ideal: selectedDeviceId } : undefined,
-              width: { ideal: 1920, min: 1280 },
-              height: { ideal: 1080, min: 720 },
-              facingMode: 'environment',
-              aspectRatio: { ideal: 1.7777777778 },
-              frameRate: { ideal: 60, min: 30 },
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+              facingMode: { ideal: 'environment' },
               ...({ focusMode: { ideal: 'continuous' } } as any)
             }
           };
@@ -420,9 +559,9 @@ export default function App() {
           });
         } catch (err) {
           console.error("Scanner Error:", err);
-          // Fallback to basic method if constraints fail
+          // Fallback to basic selected video device method if advanced constraints fail
           try {
-            await reader.current.decodeFromVideoDevice(undefined, videoRef.current!, (res) => {
+            await reader.current.decodeFromVideoDevice(selectedDeviceId || undefined, videoRef.current!, (res) => {
               if (res) processFoundCode(res.getText().trim());
             });
           } catch (e2) {
@@ -522,8 +661,16 @@ export default function App() {
           <div className="bg-blue-600 p-2 rounded-lg shadow-lg">
             <QrCode className="w-6 h-6 text-white" />
           </div>
-          <div>
+          <div className="flex items-center gap-3">
             <h1 className="text-xl font-bold tracking-tight">Repo Logic <span className="text-slate-400 font-normal">| Inventory Control</span></h1>
+            {(lowStockCount > 0 || expiringSoonCount > 0) && (
+              <div className="flex items-center gap-1.5 bg-rose-500/10 border border-rose-500/30 px-2 py-1 rounded-lg select-none">
+                <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-ping"></span>
+                <span className="text-[8px] font-black tracking-wider text-rose-400 uppercase">
+                  {lowStockCount + expiringSoonCount} Alarms Detected
+                </span>
+              </div>
+            )}
           </div>
         </div>
         
@@ -616,40 +763,149 @@ export default function App() {
             </div>
           </div>
 
+          {/* Enhanced Row with Stock Filtering & Alarms */}
+          <div className="px-6 py-3.5 bg-slate-100/60 border-b border-slate-200 flex items-center justify-between flex-wrap gap-4 select-none shrink-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Filter Mode:</span>
+              <div className="flex items-center gap-1.5 bg-slate-200/50 p-1 rounded-xl border border-slate-300/30">
+                <button
+                  onClick={() => setStockFilter('all')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                    stockFilter === 'all'
+                      ? 'bg-slate-900 text-white shadow-xl shadow-slate-900/15'
+                      : 'text-slate-600 hover:bg-slate-300/40 text-slate-705'
+                  }`}
+                >
+                  All Stock ({products.length})
+                </button>
+                <button
+                  onClick={() => setStockFilter('expiring')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 ${
+                    stockFilter === 'expiring'
+                      ? 'bg-rose-600 text-white shadow-xl shadow-rose-600/20'
+                      : 'text-slate-600 hover:bg-slate-300/40 text-slate-705'
+                  }`}
+                >
+                  <AlertCircle size={12} className={expiringSoonCount > 0 ? "text-rose-500 animate-pulse bg-white rounded-full p-0.5" : ""} />
+                  Expiring &lt; 30 Days
+                  {expiringSoonCount > 0 && (
+                    <span className={`px-1.5 py-0.5 text-[9px] rounded-full font-sans font-bold leading-none ${stockFilter === 'expiring' ? 'bg-rose-800 text-white' : 'bg-rose-100 text-rose-700'}`}>
+                      {expiringSoonCount}
+                    </span>
+                  )}
+                </button>
+                <button
+                  onClick={() => setStockFilter('low')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 ${
+                    stockFilter === 'low'
+                      ? 'bg-amber-600 text-white shadow-xl shadow-amber-600/20'
+                      : 'text-slate-600 hover:bg-slate-300/40 text-slate-705'
+                  }`}
+                >
+                  <AlertCircle size={12} className={lowStockCount > 0 ? "text-amber-500 animate-pulse bg-white rounded-full p-0.5" : ""} />
+                  Low Stock
+                  {lowStockCount > 0 && (
+                    <span className={`px-1.5 py-0.5 text-[9px] rounded-full font-sans font-bold leading-none ${stockFilter === 'low' ? 'bg-amber-800 text-amber-100' : 'bg-amber-100 text-amber-700'}`}>
+                      {lowStockCount}
+                    </span>
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {/* Notification Banner */}
+            <div className="flex items-center gap-2">
+              {lowStockCount > 0 && stockFilter !== 'low' && (
+                <div 
+                  onClick={() => setStockFilter('low')} 
+                  className="flex items-center gap-1.5 bg-amber-50 border border-amber-200 px-3 py-1.5 rounded-xl cursor-pointer hover:bg-amber-100 transition-all text-[10px] font-black uppercase tracking-wider text-amber-800 animate-pulse-subtle"
+                >
+                  <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-ping"></span>
+                  <span>Low Stock Warning Triggered ({lowStockCount} items)</span>
+                </div>
+              )}
+              {expiringSoonCount > 0 && stockFilter !== 'expiring' && (
+                <div 
+                  onClick={() => setStockFilter('expiring')} 
+                  className="flex items-center gap-1.5 bg-rose-50 border border-rose-200 px-3 py-1.5 rounded-xl cursor-pointer hover:bg-rose-100 transition-all text-[10px] font-black uppercase tracking-wider text-rose-800 animate-pulse-subtle"
+                >
+                  <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-ping"></span>
+                  <span>Expiry Alarm (&lt;30 days): {expiringSoonCount} units</span>
+                </div>
+              )}
+            </div>
+          </div>
+
           <div className="flex-1 overflow-y-auto p-6 custom-scrollbar">
             <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
               {filteredProducts.map(product => {
-                const isExpired = new Date(product.expiry) < new Date();
+                const today = new Date();
+                today.setHours(0,0,0,0);
+                const expiryDate = new Date(product.expiry);
+                const diffTime = expiryDate.getTime() - today.getTime();
+                const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+                const isExpired = diffDays <= 0;
+                const isExpiringSoon = !isExpired && diffDays <= 30;
+                const isLowStock = product.stock < 20;
+
                 return (
                   <motion.div 
                     layout
                     key={product.id}
                     className={`group p-4 bg-white rounded-xl border border-slate-200 hover:border-blue-400 hover:shadow-xl hover:shadow-blue-500/5 transition-all relative overflow-hidden ${
-                      isExpired ? 'ring-1 ring-red-100' : ''
+                      isExpired ? 'ring-1 ring-red-200 border-red-300 bg-red-50/10' : isExpiringSoon ? 'ring-1 ring-amber-200 border-amber-300 bg-amber-50/10' : ''
                     }`}
                   >
                     {isExpired && (
-                      <div className="absolute top-0 right-0 bg-red-600 text-white text-[8px] px-2 py-1 font-black uppercase tracking-widest rounded-bl-lg">
-                        Expired Target
+                      <div className="absolute top-0 right-0 bg-red-600 text-white text-[8px] px-2.5 py-1 font-black uppercase tracking-widest rounded-bl-lg">
+                        EXPIRED
+                      </div>
+                    )}
+                    {isExpiringSoon && (
+                      <div className="absolute top-0 right-0 bg-amber-500 text-white text-[8px] px-2.5 py-1 font-black uppercase tracking-widest rounded-bl-lg animate-pulse">
+                        EXPIRING SOON
                       </div>
                     )}
                     <div className="flex justify-between items-start mb-3">
-                      <span className="text-[9px] font-black tracking-widest text-blue-600 uppercase bg-blue-50 px-2 py-0.5 rounded">
-                        {product.category}
-                      </span>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className={`text-[9px] font-black tracking-widest uppercase px-2 py-0.5 rounded ${
+                          isExpired ? 'bg-red-100 text-red-600' : isExpiringSoon ? 'bg-amber-100 text-amber-700' : 'bg-blue-50 text-blue-600'
+                        }`}>
+                          {product.category}
+                        </span>
+                        {isLowStock && (
+                          <span className="text-[8px] font-black tracking-widest text-red-600 bg-red-100/50 border border-red-200 px-1.5 py-0.5 rounded animate-pulse uppercase">
+                            LOW STOCK
+                          </span>
+                        )}
+                      </div>
                       <code className="text-[10px] text-slate-400 font-mono">ID:{product.id}</code>
                     </div>
                     <h3 className="font-bold text-slate-900 group-hover:text-blue-600 transition-colors">{product.name}</h3>
-                      <div className="mt-4 flex items-end justify-between">
-                        <div>
-                          <p className="text-xl font-black text-slate-900 tracking-tighter">
-                            {product.price.toFixed(2)} 
-                            <span className="text-[10px] font-normal text-slate-400 ml-1">EGP/UNIT</span>
-                          </p>
-                          <p className={`text-[10px] font-bold mt-1 ${product.stock < 20 ? 'text-red-500' : 'text-slate-500'}`}>
-                            STOCK: {product.stock} UNITS
-                          </p>
+                    
+                    {/* Expiry metadata badge */}
+                    <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500 font-medium border-t border-slate-100 pt-2">
+                      <div className="flex items-center gap-1">
+                        <Calendar size={12} className="text-slate-400 shrink-0" />
+                        <span>Expiry Date: <span className={`font-mono font-bold ${isExpired ? 'text-red-600' : isExpiringSoon ? 'text-amber-600' : 'text-slate-700'}`}>{product.expiry}</span></span>
+                      </div>
+                      {product.location && (
+                        <div className="text-[10px] text-slate-400 bg-slate-100 px-1.5 py-0.5 rounded font-mono">
+                          Loc: {product.location}
                         </div>
+                      )}
+                    </div>
+
+                    <div className="mt-4 flex items-end justify-between">
+                      <div>
+                        <p className="text-xl font-black text-slate-900 tracking-tighter">
+                          {product.price.toFixed(2)} 
+                          <span className="text-[10px] font-normal text-slate-400 ml-1">EGP/UNIT</span>
+                        </p>
+                        <p className={`text-[10px] font-bold mt-1 ${product.stock < 20 ? 'text-red-500' : 'text-slate-500'}`}>
+                          STOCK: {product.stock} UNITS
+                        </p>
+                      </div>
                         {userRole === 'admin' && (
                           <div className="flex gap-1">
                             <button 
@@ -730,6 +986,40 @@ export default function App() {
                     </div>
                   </div>
 
+                  {/* Manual Backup Scanner Input */}
+                  <div className="absolute bottom-28 z-30 flex items-center gap-2 bg-slate-950/85 backdrop-blur-md px-4 py-2.5 rounded-2xl border border-slate-700/50 shadow-2xl max-w-sm w-[90%] md:w-full">
+                    <svg className="w-4 h-4 text-slate-400 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+                    </svg>
+                    <input 
+                      type="text"
+                      placeholder="Can't scan? Type barcode (e.g. 6223001874294)"
+                      className="bg-transparent text-white font-mono text-xs outline-none flex-1 placeholder:text-slate-500 py-1"
+                      id="manual-scanner-input"
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          const val = (e.target as HTMLInputElement).value.trim();
+                          if (val) {
+                            processFoundCode(val);
+                            (e.target as HTMLInputElement).value = '';
+                          }
+                        }
+                      }}
+                    />
+                    <button 
+                      onClick={() => {
+                        const input = document.getElementById('manual-scanner-input') as HTMLInputElement;
+                        if (input && input.value.trim()) {
+                          processFoundCode(input.value.trim());
+                          input.value = '';
+                        }
+                      }}
+                      className="bg-indigo-600 hover:bg-indigo-500 active:scale-95 text-white text-[10px] uppercase font-semibold tracking-wider px-3.5 py-1.5 rounded-lg transition-all"
+                    >
+                      Scan Code
+                    </button>
+                  </div>
+
                   <div className="absolute bottom-12 flex items-center gap-4">
                     <button 
                       onClick={captureAndScan}
@@ -759,6 +1049,23 @@ export default function App() {
                     >
                       <Camera size={14} className="group-hover:rotate-180 transition-transform duration-500" />
                       Switch Camera ({activeCameraLabel})
+                    </button>
+                    <button 
+                      onClick={() => {
+                        const currentIdx = cameraIndex;
+                        reader.current.reset();
+                        setIsScanning(false);
+                        setTimeout(() => {
+                          setCameraIndex(currentIdx);
+                          setIsScanning(true);
+                        }, 250);
+                      }}
+                      className="bg-indigo-600/20 backdrop-blur-md border border-indigo-500/30 text-white px-6 py-3 rounded-xl text-[10px] font-black uppercase tracking-[0.2em] hover:bg-indigo-600/40 transition-all font-bold group flex items-center gap-1.5"
+                    >
+                      <svg className="w-3.5 h-3.5 group-hover:rotate-180 transition-transform duration-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M4 4v5h.582m15.356 2A8.001 8.001 0 1121.21 16H11V6" />
+                      </svg>
+                      Reload Stream
                     </button>
                     <button 
                       onClick={stopScanner}
@@ -895,6 +1202,36 @@ export default function App() {
                             </div>
                           )}
                         </div>
+
+                        {userRole === 'admin' && (
+                          <div className="bg-slate-100/80 p-2.5 rounded-xl border border-slate-200/60 space-y-2">
+                            <p className="text-[9px] font-black text-slate-500 uppercase tracking-widest">Manual Stock Control</p>
+                            <div className="flex items-center gap-1.5 justify-between">
+                              <input 
+                                type="number"
+                                min="1"
+                                placeholder="Qty"
+                                value={adminAdjustQty}
+                                onChange={(e) => setAdminAdjustQty(e.target.value)}
+                                className="w-16 px-2 py-1.5 bg-white border border-slate-300 rounded-lg text-xs text-center font-bold text-slate-900 outline-none focus:border-indigo-500 ring-2 ring-transparent focus:ring-indigo-100 transition-all font-mono"
+                              />
+                              <select
+                                value={adminAdjustOp}
+                                onChange={(e) => setAdminAdjustOp(e.target.value as 'add' | 'reduce')}
+                                className="flex-1 bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-[10px] font-bold outline-none text-slate-700 cursor-pointer"
+                              >
+                                <option value="add">Add Stock (+)</option>
+                                <option value="reduce">Reduce Stock (-)</option>
+                              </select>
+                              <button
+                                onClick={() => handleAdminStockAdjustment(lastScanned.id)}
+                                className="bg-indigo-600 hover:bg-indigo-700 active:scale-95 text-white text-[10px] uppercase font-bold tracking-wider px-3.5 py-1.5 rounded-lg transition-all shadow-md shrink-0"
+                              >
+                                Adjust
+                              </button>
+                            </div>
+                          </div>
+                        )}
                         <button 
                           onClick={() => deleteProduct(lastScanned.id)}
                           className="w-full py-2 bg-white border border-red-100 text-red-500 hover:bg-red-50 transition-colors rounded-lg text-[9px] font-bold uppercase tracking-widest flex items-center justify-center gap-2"

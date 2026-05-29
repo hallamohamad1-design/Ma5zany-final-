@@ -8,7 +8,8 @@ export default defineConfig(({mode}) => {
   return {
     plugins: [react(), tailwindcss()],
     define: {
-      'process.env.GEMINI_API_KEY': JSON.stringify(env.GEMINI_API_KEY),
+      // Secret keys must never be exposed to the browser.
+      // Use server-side API routes instead.
     },
     resolve: {
       alias: {
